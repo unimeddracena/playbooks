@@ -1,0 +1,101 @@
+---
+# Playbook específico para Windows Server 2016
+# Trata o bug conhecido de race condition na compilação C# do Ansible
+# (Directory.Delete x TempFileCollection), que costuma derrubar o
+# win_updates como fatal nesses hosts. Ver: ansible/ansible#85976
+#
+# Uso:
+#   ansible-playbook -i inventario atualizar_ws2016.yml --limit ws2016
+#
+# Pré-requisito de inventário (grupo "ws2016"):
+#   [ws2016:vars]
+#   ansible_connection=winrm
+#   ansible_winrm_transport=ntlm   # ou kerberos/credssp, conforme seu ambiente
+#   ansible_port=5986
+
+- name: Atualizar Windows Server 2016
+  hosts: ws2016
+  gather_facts: yes
+
+  vars:
+    # Timeouts maiores para aguentar download + instalação + reboot
+    ansible_winrm_read_timeout_sec: 90
+    ansible_winrm_operation_timeout_sec: 60
+    ansible_winrm_connection_timeout: 90
+
+    # Release mínimo do .NET Framework 4.8 (registro NDP\v4\Full\Release)
+    dotnet48_release_minimo: 528040
+
+    # Caminho local (no controlador) do instalador offline do .NET 4.8.
+    # Baixe previamente em: https://dotnet.microsoft.com/download/dotnet-framework/net48
+    dotnet48_installer_local: "files/ndp48-x86-x64-allos-enu.exe"
+    dotnet48_installer_remoto: "C:\\Windows\\Temp\\ndp48-installer.exe"
+
+  tasks:
+
+    - name: Checar versão do .NET Framework instalada
+      ansible.windows.win_reg_stat:
+        path: HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full
+        name: Release
+      register: dotnet_reg
+
+    - name: Definir se o .NET Framework está desatualizado (< 4.8)
+      ansible.builtin.set_fact:
+        dotnet_desatualizado: "{{ (dotnet_reg.value | default(0) | int) < dotnet48_release_minimo }}"
+
+    - name: Avisar quando o .NET Framework estiver abaixo da 4.8
+      ansible.builtin.debug:
+        msg: >-
+          ATENÇÃO: .NET Framework release={{ dotnet_reg.value | default('não encontrado') }}
+          está abaixo do mínimo recomendado ({{ dotnet48_release_minimo }} = 4.8).
+          Isso aumenta a chance de falha no win_updates por race condition
+          na limpeza de arquivos temporários de compilação C#.
+      when: dotnet_desatualizado
+
+    - name: Copiar instalador do .NET Framework 4.8 para o host
+      ansible.windows.win_copy:
+        src: "{{ dotnet48_installer_local }}"
+        dest: "{{ dotnet48_installer_remoto }}"
+      when: dotnet_desatualizado
+
+    - name: Instalar .NET Framework 4.8 (requer reboot)
+      ansible.windows.win_package:
+        path: "{{ dotnet48_installer_remoto }}"
+        arguments: "/q /norestart"
+        product_id: "{be17a72d-fa27-4bfa-b9de-4d54394f9550}"  # .NET Framework 4.8
+        state: present
+      register: dotnet_install
+      when: dotnet_desatualizado
+
+    - name: Reiniciar após instalar o .NET Framework 4.8, se necessário
+      ansible.windows.win_reboot:
+        reboot_timeout: 1200
+      when:
+        - dotnet_desatualizado
+        - dotnet_install is changed
+
+    - name: Instalar atualizações críticas e de segurança
+      ansible.windows.win_updates:
+        category_names:
+          - SecurityUpdates
+          - CriticalUpdates
+          - UpdateRollups
+        state: installed
+        reboot: no          # reboot tratado numa task separada, de forma controlada
+        use_scheduled_task: true
+      become: yes
+      become_method: runas
+      become_user: SYSTEM
+      register: update_result
+      until: update_result is succeeded
+      retries: 3
+      delay: 15
+
+    - name: Reiniciar se alguma atualização exigir reboot
+      ansible.windows.win_reboot:
+        reboot_timeout: 1800
+      when: update_result.reboot_required | default(false)
+
+    - name: Mostrar atualizações instaladas
+      ansible.builtin.debug:
+        msg: "{{ update_result.updates }}"
